@@ -1,7 +1,12 @@
 import sqlite3
+import sys
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "verduleria.db"
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "verduleria.db"
 
 
 def get_connection():
@@ -27,7 +32,10 @@ def init_db():
             purchase_price REAL NOT NULL DEFAULT 0 CHECK(purchase_price >= 0),
             profit_percent REAL NOT NULL DEFAULT 0 CHECK(profit_percent >= 0),
             price REAL NOT NULL CHECK(price >= 0),
-            unit TEXT NOT NULL CHECK(unit IN ('kg', 'unidad'))
+            unit TEXT NOT NULL CHECK(unit IN ('kg', 'unidad')),
+            promo_enabled INTEGER NOT NULL DEFAULT 0 CHECK(promo_enabled IN (0, 1)),
+            promo_quantity REAL NOT NULL DEFAULT 0 CHECK(promo_quantity >= 0),
+            promo_price REAL NOT NULL DEFAULT 0 CHECK(promo_price >= 0)
         );
 
         CREATE TABLE IF NOT EXISTS cash_sessions (
@@ -71,12 +79,18 @@ def init_db():
         );
         """
     )
-    # Migration for existing DBs that predate purchase_price/profit_percent.
+    # Migration for existing DBs that predate newer columns.
     cols = _column_names(conn, "products")
     if "purchase_price" not in cols:
         cur.execute("ALTER TABLE products ADD COLUMN purchase_price REAL NOT NULL DEFAULT 0")
         cur.execute("UPDATE products SET purchase_price = price WHERE purchase_price = 0")
     if "profit_percent" not in cols:
         cur.execute("ALTER TABLE products ADD COLUMN profit_percent REAL NOT NULL DEFAULT 0")
+    if "promo_enabled" not in cols:
+        cur.execute("ALTER TABLE products ADD COLUMN promo_enabled INTEGER NOT NULL DEFAULT 0")
+    if "promo_quantity" not in cols:
+        cur.execute("ALTER TABLE products ADD COLUMN promo_quantity REAL NOT NULL DEFAULT 0")
+    if "promo_price" not in cols:
+        cur.execute("ALTER TABLE products ADD COLUMN promo_price REAL NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()

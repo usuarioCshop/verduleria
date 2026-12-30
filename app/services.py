@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from app.db import get_connection
 
 
@@ -35,43 +35,66 @@ def list_products():
     return [dict(r) for r in rows]
 
 
-def add_product(name, purchase_price, profit_percent, unit):
+def _normalize_promo(promo_enabled, promo_quantity, promo_price):
+    promo_enabled = 1 if promo_enabled else 0
+    promo_quantity = float(promo_quantity or 0)
+    promo_price = float(promo_price or 0)
+    if promo_quantity < 0:
+        raise ValueError("La cantidad de promoción no puede ser negativa.")
+    if promo_price < 0:
+        raise ValueError("El precio de promoción no puede ser negativo.")
+    if promo_enabled:
+        if promo_quantity <= 0:
+            raise ValueError("La cantidad de promoción debe ser mayor a 0.")
+        if promo_price <= 0:
+            raise ValueError("El precio de promoción debe ser mayor a 0.")
+    else:
+        # keep values as-is or normalize; keep simple
+        pass
+    return promo_enabled, promo_quantity, promo_price
+
+
+def add_product(name, purchase_price, profit_percent, unit, promo_enabled=False, promo_quantity=0, promo_price=0):
     name = (name or "").strip()
     if not name:
         raise ValueError("El nombre del producto es obligatorio.")
     if unit not in ("kg", "unidad"):
         raise ValueError("La unidad debe ser 'kg' o 'unidad'.")
     sale_price = compute_sale_price(purchase_price, profit_percent)
+    promo_enabled, promo_quantity, promo_price = _normalize_promo(promo_enabled, promo_quantity, promo_price)
     conn = get_connection()
     try:
         conn.execute(
             """
-            INSERT INTO products (name, purchase_price, profit_percent, price, unit)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO products (name, purchase_price, profit_percent, price, unit, promo_enabled, promo_quantity, promo_price)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, float(purchase_price), float(profit_percent), sale_price, unit),
+            (name, float(purchase_price), float(profit_percent), sale_price, unit, promo_enabled, promo_quantity, promo_price),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def update_product(product_id, name, purchase_price, profit_percent, unit):
+def update_product(product_id, name, purchase_price, profit_percent, unit, promo_enabled=False, promo_quantity=0, promo_price=0):
     name = (name or "").strip()
     if not name:
         raise ValueError("El nombre del producto es obligatorio.")
     if unit not in ("kg", "unidad"):
         raise ValueError("La unidad debe ser 'kg' o 'unidad'.")
     sale_price = compute_sale_price(purchase_price, profit_percent)
+    promo_enabled, promo_quantity, promo_price = _normalize_promo(promo_enabled, promo_quantity, promo_price)
     conn = get_connection()
     try:
         conn.execute(
             """
             UPDATE products
-            SET name = ?, purchase_price = ?, profit_percent = ?, price = ?, unit = ?
+            SET name = ?, purchase_price = ?, profit_percent = ?, price = ?, unit = ?,
+                promo_enabled = ?, promo_quantity = ?, promo_price = ?
             WHERE id = ?
             """,
-            (name, float(purchase_price), float(profit_percent), sale_price, unit, product_id),
+            (name, float(purchase_price), float(profit_percent), sale_price, unit,
+             promo_enabled, promo_quantity, promo_price, product_id),
         )
         conn.commit()
     finally:
@@ -290,3 +313,98 @@ def get_sale(sale_id):
     ).fetchall()
     conn.close()
     return {"sale": dict(sale), "items": [dict(i) for i in items]}
+
+
+# --- Reports ---
+
+def list_closed_cash_sessions(date_from=None, date_to=None, today=None):
+    """
+    Returns closed cash sessions with summary fields.
+    If date_from and date_to are not provided, defaults to last 30 days.
+    Dates are 'YYYY-MM-DD' strings and filter by closed_at date.
+    """
+    if today is None:
+        today_dt = datetime.now().date()
+    else:
+        today_dt = datetime.strptime(str(today), "%Y-%m-%d").date()
+
+    df = (str(date_from).strip() if date_from else "")
+    dt = (str(date_to).strip() if date_to else "")
+
+    if not df and not dt:
+        dt_obj = today_dt
+        df_obj = today_dt - timedelta(days=30)
+        df = df_obj.strftime("%Y-%m-%d")
+        dt = dt_obj.strftime("%Y-%m-%d")
+
+    # if only one bound provided, use it as both? better require/handle simply
+    if df and not dt:
+        dt = df
+    if dt and not df:
+        df = dt
+
+    # validate format
+    try:
+        datetime.strptime(df, "%Y-%m-%d")
+        datetime.strptime(dt, "%Y-%m-%d")
+    except Exception:
+        raise ValueError("Las fechas deben tener formato YYYY-MM-DD.")
+
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT * FROM cash_sessions
+        WHERE status = 'closed'
+          AND date(closed_at) >= date(?)
+          AND date(closed_at) <= date(?)
+        ORDER BY closed_at DESC, id DESC
+        """,
+        (df, dt),
+    ).fetchall()
+    conn.close()
+
+    result = []
+    for s in rows:
+        summary = get_cash_summary(s["id"])
+        counted = summary.get("closing_counted")
+        expected = summary.get("expected")
+        diff = (float(counted) - float(expected)) if counted is not None else None
+        result.append({
+            "id": s["id"],
+            "opened_at": s["opened_at"],
+            "closed_at": s["closed_at"],
+            "opening_amount": float(s["opening_amount"]),
+            "sales_total": summary["sales_total"],
+            "income_total": summary["income_total"],
+            "expense_total": summary["expense_total"],
+            "expected": expected,
+            "closing_counted": counted,
+            "difference": diff,
+        })
+    return result
+
+
+def get_top_selling_products(limit=10):
+    try:
+        limit = int(limit)
+    except Exception:
+        raise ValueError("La cantidad de productos a mostrar debe ser un número entero.")
+    if limit <= 0:
+        raise ValueError("La cantidad de productos a mostrar debe ser mayor a 0.")
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT
+            product_name,
+            unit,
+            SUM(quantity) AS total_quantity,
+            SUM(subtotal) AS total_amount
+        FROM sale_items
+        GROUP BY product_name, unit
+        ORDER BY total_quantity DESC, total_amount DESC, product_name ASC
+        LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
